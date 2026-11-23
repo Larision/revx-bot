@@ -247,6 +247,35 @@ class GridLevelHoleTests(unittest.TestCase):
         self.assertFalse(engine._build_state_snapshot_locked()["fill_empty_enabled"])
         save_state.assert_called_once()
 
+    def test_whitelisted_ip_error_pauses_fill_detection_and_notifies_once(self) -> None:
+        engine = self._engine()
+        blocked = {
+            "error": True,
+            "status_code": 401,
+            "body": {"message": "API key can only be used for authentication from whitelisted IP"},
+        }
+        with patch("engine.get_historical_orders", return_value=(blocked, [])), patch(
+            "engine.get_active_orders"
+        ) as active_orders, patch("engine._notify") as notify:
+            filled, _logs = engine.detect_fills(Decimal("100"))
+            self.assertEqual(filled, [])
+            self.assertTrue(engine.get_runtime_snapshot()["fills_paused_for_whitelisted_ip"])
+            active_orders.assert_not_called()
+            notify.assert_called_once()
+
+            engine.detect_fills(Decimal("100"))
+            notify.assert_called_once()
+
+    def test_ip_pause_is_not_triggered_by_an_unrelated_401(self) -> None:
+        engine = self._engine()
+        response = {
+            "error": True,
+            "status_code": 401,
+            "body": {"message": "Invalid API key"},
+        }
+        self.assertFalse(engine._is_whitelisted_ip_error(response))
+        self.assertFalse(engine.get_runtime_snapshot()["fills_paused_for_whitelisted_ip"])
+
     def test_fill_empty_preview_lists_all_empty_sides_when_center_is_active(self) -> None:
         engine = self._engine()
         with engine._state_lock:

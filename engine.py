@@ -124,6 +124,9 @@ class GridEngine(TrailingPolicyMixin):
         # Control de hilos y sincronización
         self._stop_event = threading.Event()
         self._state_lock = threading.RLock()
+        # Pausa de seguridad cuando Revolut rechaza la IP pública actual. No se
+        # persiste: tras reiniciar se vuelve a comprobar la API normalmente.
+        self._fills_paused_for_whitelisted_ip: bool = False
 
         # Flags de trailing
         self.trailing_up_mode: str = 'extended'  # 'off' | 'on' | 'extended' | 'fixed_quote'
@@ -424,6 +427,7 @@ class GridEngine(TrailingPolicyMixin):
                 "trailing_down_mode": self.trailing_down_mode,
                 "trailing_down_enabled": self.trailing_down_enabled,
                 "fill_empty_enabled": self.fill_empty_enabled,
+                "fills_paused_for_whitelisted_ip": self._fills_paused_for_whitelisted_ip,
                 "trailing_down_extended_drops": self._trailing_down_extended_drops,
                 "levels": list(self.levels),
                 "extended_levels": dict(self.extended_levels),
@@ -1190,6 +1194,37 @@ class GridEngine(TrailingPolicyMixin):
     # DETECT FILLS
     # ----------------------------------------------------------
 
+    @staticmethod
+    def _is_whitelisted_ip_error(response: Any) -> bool:
+        """Indica si una respuesta de API rechaza la IP pública actual."""
+        if not isinstance(response, dict) or response.get("status_code") != 401:
+            return False
+        body = response.get("body")
+        message = body.get("message", "") if isinstance(body, dict) else body
+        return "whitelisted ip" in str(message).lower()
+
+    def _pause_fills_for_whitelisted_ip(self) -> None:
+        """Pausa una sola vez la detección de fills y avisa al operador."""
+        with self._state_lock:
+            if self._fills_paused_for_whitelisted_ip:
+                return
+            self._fills_paused_for_whitelisted_ip = True
+        message = (
+            "[ENGINE] Detección de fills pausada: la API rechazó la IP pública actual "
+            "(no está en la lista blanca). Se reintentará cada 5 minutos."
+        )
+        log_event(message, "error")
+        _notify("⚠️ API bloqueada por IP no autorizada. Detección de fills pausada; reintento cada 5 min.")
+
+    def _resume_fills_after_ip_recovery(self) -> None:
+        """Reanuda la detección tras una comprobación autenticada satisfactoria."""
+        with self._state_lock:
+            if not self._fills_paused_for_whitelisted_ip:
+                return
+            self._fills_paused_for_whitelisted_ip = False
+        log_event("[ENGINE] API recuperada para la IP autorizada; detección de fills reanudada.", "info")
+        _notify("✅ API recuperada para la IP autorizada. Detección de fills reanudada.")
+
     def detect_fills(self, current_price: Optional[Decimal] = None) -> Tuple[List[str], List[LogEntry]]:
         """
         Detecta órdenes ejecutadas consultando el historial de filled.
@@ -1222,6 +1257,9 @@ class GridEngine(TrailingPolicyMixin):
         hist_resp, hist_logs = get_historical_orders(limit=hist_limit)
         for l in hist_logs:
             log_event(f"[DETECT_FILLS] {l['msg']}", l["level"], logs)
+        if self._is_whitelisted_ip_error(hist_resp):
+            self._pause_fills_for_whitelisted_ip()
+            return [], logs
 
         confirmed_filled_ids: set[str] = set()
         if isinstance(hist_resp, dict) and isinstance(hist_resp.get("data"), list):
@@ -1234,6 +1272,9 @@ class GridEngine(TrailingPolicyMixin):
         active_api_resp, active_logs = get_active_orders()
         for l in active_logs:
             log_event(f"[DETECT_FILLS] {l['msg']}", l["level"], logs)
+        if self._is_whitelisted_ip_error(active_api_resp):
+            self._pause_fills_for_whitelisted_ip()
+            return [], logs
 
         current_api_ids: set[str] = set()
         if isinstance(active_api_resp, dict) and isinstance(active_api_resp.get("data"), list):
@@ -2208,6 +2249,7 @@ class GridEngine(TrailingPolicyMixin):
 
         last_recovery = time.time()
         last_current_price_update = time.time()
+        last_ip_api_check = 0.0
 
         self._stop_event.clear()
 
@@ -2222,6 +2264,29 @@ class GridEngine(TrailingPolicyMixin):
                 if self._stop_event.is_set():
                     break
 
+                # Una IP no autorizada no se resuelve reintentando cada ciclo.
+                # Usamos un endpoint privado de solo lectura como comprobación
+                # autenticada y no ejecutamos detección ni recuperación mientras
+                # siga bloqueado.
+                with self._state_lock:
+                    fills_paused_for_ip = self._fills_paused_for_whitelisted_ip
+                now = time.time()
+                if fills_paused_for_ip:
+                    if now - last_ip_api_check < 300:
+                        continue
+                    last_ip_api_check = now
+                    health_resp, health_logs = get_active_orders()
+                    for item in health_logs:
+                        log_event(f"[ENGINE] Comprobación de API: {item['msg']}", item["level"])
+                    if self._is_whitelisted_ip_error(health_resp):
+                        log_event("[ENGINE] API sigue bloqueada por IP no autorizada; próximo reintento en 5 minutos.", "warning")
+                        continue
+                    if isinstance(health_resp, dict) and not health_resp.get("error"):
+                        self._resume_fills_after_ip_recovery()
+                    else:
+                        log_event("[ENGINE] Comprobación de API sin recuperación confirmada; próximo reintento en 5 minutos.", "warning")
+                        continue
+
                 current_price, _ = get_current_price()
                 if current_price is None:
                     log_event("[ENGINE] No se pudo obtener precio actual, reintentando...", "warning")
@@ -2231,6 +2296,14 @@ class GridEngine(TrailingPolicyMixin):
                     self.current_price = current_price
 
                 filled, _ = self.detect_fills(current_price)
+                with self._state_lock:
+                    fills_paused_for_ip = self._fills_paused_for_whitelisted_ip
+                if fills_paused_for_ip:
+                    # El error acaba de ocurrir en detect_fills: no intentar
+                    # fill_empty en este ciclo ni repetir la comprobación antes
+                    # de los cinco minutos establecidos.
+                    last_ip_api_check = time.time()
+                    continue
 
                 if filled:
                     fill_snapshots: Dict[str, OrderInfo] = {}

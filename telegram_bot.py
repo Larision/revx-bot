@@ -874,6 +874,8 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"Trailing up   : `{trailing_mode_label(_get_trailing_up_mode(eng))}`",
         f"Trailing down : `{trailing_mode_label(_get_trailing_down_mode(eng))}`",
     ]
+    if snapshot.get("fills_paused_for_whitelisted_ip"):
+        lines.append("⚠️ *Fills pausados*: IP pública no autorizada; comprobación cada 5 min.")
     await message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
