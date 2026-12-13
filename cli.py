@@ -2791,10 +2791,14 @@ def run_cli() -> None:
             print("\n=== Configuración global ===")
 
             try:
-                config_mode = input_with_esc("¿Deseas usar una configuración automática o manual? (a/m): ").strip().lower()
+                config_mode = input_with_esc(
+                    "¿Deseas usar una configuración automática o manual? (a/m) [m]: "
+                ).strip().lower() or "m"
 
                 if config_mode in {"a", "auto", "automatica", "automática"}:
-                    preset = input_with_esc("Tipo de configuración automática (agresiva/relajada)(a/r): ").strip().lower()
+                    preset = input_with_esc(
+                        "Tipo de configuración automática (agresiva/relajada) (a/r) [a]: "
+                    ).strip().lower() or "a"
                     if preset in {"a", "agresiva", "aggressive"}:
                         reserve_percent = Decimal("0.05")
                         total_lines = 20
@@ -2809,7 +2813,15 @@ def run_cli() -> None:
                         log_event("Configuración automática inválida. Usa agresiva o relajada.", "error")
                         continue
 
-                    total_usdc_raw = input_with_esc("¿Cuánto USDC quieres utilizar en total?: ").strip().lower()
+                    configured_total_usdc = bot_usdc_budget_default + reserve_usdc_default
+                    if configured_total_usdc > 0:
+                        automatic_total_default = _fmt_usdc_value(configured_total_usdc)
+                    else:
+                        automatic_total_default = "max"
+                    total_usdc_raw = input_with_esc(
+                        f"¿Cuánto USDC quieres utilizar en total? [{automatic_total_default}] "
+                        "(max/todo = disponible): "
+                    ).strip().lower() or automatic_total_default.lower()
                     available_usdc = Decimal("0")
                     balances_ok = False
                     if total_usdc_raw in {"max", "todo", "all"}:
@@ -3037,8 +3049,9 @@ def run_cli() -> None:
                             step_value = (current_price * parsed_step_percent).quantize(TICK_SIZE, rounding=ROUND_DOWN)
                             confirm_step = input_with_esc(
                                 f"El step sería de {_price_key(step_value)} USDC "
-                                f"({fmt_amount(parsed_step_percent * Decimal('100'))}%). Confirmar? (s/n): "
-                            ).strip().lower()
+                                f"({fmt_amount(parsed_step_percent * Decimal('100'))}%). "
+                                "Confirmar? (s/n) [s]: "
+                            ).strip().lower() or "s"
                             if confirm_step.startswith("s"):
                                 step_percent_default = parsed_step_percent
                                 break
